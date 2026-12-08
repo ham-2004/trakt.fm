@@ -173,8 +173,11 @@ async def grid(ctx: commands.Context, kind=None, member=None):
             heading, footer = "Latest on Letterboxd", f"Latest {len(items)} diary entries"
         else:
             shows = kind == "shows"
-            history = await trakt_api.get_history(web, target.username, "shows" if shows else "movies",
-                                                  limit=100 if shows else 20, full=False)
+            history, movies, episodes = await asyncio.gather(
+                trakt_api.get_history(web, target.username, "shows" if shows else "movies",
+                                      limit=100 if shows else 20, full=False),
+                trakt_api.count(web, target.username, "history", "movies"),
+                trakt_api.count(web, target.username, "history", "episodes"))
             if history is None:
                 return await ctx.send(embed=load_failed("trakt"))
             picked, seen = [], set()
@@ -189,9 +192,8 @@ async def grid(ctx: commands.Context, kind=None, member=None):
                     break
             urls = await asyncio.gather(*(trakt_poster(web, k, item) for k, item in picked))
             items = [(grid_size(url), plain_title(item)) for url, (_, item) in zip(urls, picked)]
-            movies, show_count = await ctx.bot.db.counts(target.username)
             heading = "Latest shows" if shows else "Latest movies"
-            footer = f"{movies:,} movies · {show_count:,} episodes"
+            footer = f"{movies or 0:,} movie plays · {episodes or 0:,} episodes"
 
         if not items:
             return await ctx.send(embed=info_embed("Nothing to show yet."))

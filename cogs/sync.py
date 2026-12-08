@@ -27,20 +27,43 @@ class SyncCog(commands.Cog):
 
     @tasks.loop(minutes=config.SYNC_INTERVAL_MINUTES)
     async def sync_history(self):
-        db, web = self.bot.db, self.bot.web
-        total = 0
-        for discord_id, username, since in await db.trakt_users_to_sync():
+        changed = 0
+        for discord_id, username, since in await self.bot.db.trakt_users_to_sync():
             try:
-                if username not in self.backfilled and await db.missing_runtimes(username):
-                    since = None  # Re-read history once to fill in runtimes saved before v3
-                    self.backfilled.add(username)
-                pages = INCREMENTAL_MAX_PAGES if since else config.FIRST_SYNC_MAX_PAGES
-                entries = await trakt_api.fetch_new_history(web, username, since, max_pages=pages)
-                total += await db.save_history(discord_id, username, entries)
+                changed += await self._sync_user(discord_id, username, since)
             except Exception:  # One user's bad data must not stop everyone else's sync
                 logger.exception("History sync failed for user %s", discord_id)
-        if total:
-            logger.info("History sync saved %s new items", total)
+        if changed:
+            logger.info("History sync updated %s users", changed)
+
+    async def _sync_user(self, discord_id: int, username: str, since) -> int:
+        """Returns 1 if the saved history changed.
+
+        Trakt's history total is one cheap request. If it matches what we hold, there's nothing to do.
+        If not, and the account is small enough, re-read it all: watches can be logged with an earlier
+        date or deleted, and an incremental "newer than X" sync misses both. Very large accounts fall
+        back to incremental syncs to stay inside the rate limit (M5)."""
+        db, web = self.bot.db, self.bot.web
+        remote = await trakt_api.count(web, username, "history")
+        if remote is None:
+            return 0
+        saved = sum(await db.counts(username))
+        needs_runtimes = username not in self.backfilled and await db.missing_runtimes(username)
+        if remote == saved and not needs_runtimes:
+            return 0
+        self.backfilled.add(username)
+
+        if remote <= config.FIRST_SYNC_MAX_PAGES * config.SYNC_PAGE_SIZE:
+            entries = await trakt_api.fetch_new_history(web, username, None, max_pages=config.FIRST_SYNC_MAX_PAGES)
+            if len(entries) >= remote:
+                await db.replace_history(discord_id, username, entries)
+                return 1
+            # A page failed part-way: keep what we have and add what we got
+            return int(await db.save_history(discord_id, username, entries) > 0)
+
+        pages = INCREMENTAL_MAX_PAGES if since else config.FIRST_SYNC_MAX_PAGES
+        entries = await trakt_api.fetch_new_history(web, username, since, max_pages=pages)
+        return int(await db.save_history(discord_id, username, entries) > 0)
 
     @tasks.loop(hours=24)
     async def housekeeping(self):

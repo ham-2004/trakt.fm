@@ -240,6 +240,13 @@ class Database:
         await self.conn.commit()
         return added
 
+    async def replace_history(self, discord_id: int, username: str, entries: list[dict]) -> int:
+        """Swaps the saved history for a complete fresh copy, in one transaction. Catches watches logged
+        with an earlier date and ones deleted on Trakt, which an incremental sync can't see."""
+        await self._delete_history(username)
+        await self.conn.execute("UPDATE users SET trakt_synced_at = NULL WHERE discord_id = ?", (str(discord_id),))
+        return await self.save_history(discord_id, username, entries)  # Commits
+
     async def _delete_history(self, username: str):
         await self.conn.execute("DELETE FROM movies WHERE username = ?", (username,))
         await self.conn.execute("DELETE FROM shows WHERE username = ?", (username,))
