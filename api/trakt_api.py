@@ -138,6 +138,11 @@ async def request_device_code(web: HttpClient) -> Optional[dict]:
     return resp.data if resp and resp.status == 200 else None
 
 
+def activation_url(code: dict) -> str:
+    """The activation page with the user's code already filled in, so they only sign in and approve."""
+    return f"{code['verification_url']}?user_code={quote(code['user_code'], safe='')}"
+
+
 async def poll_device_token(web: HttpClient, device_code: str) -> Optional[Response]:
     """200 = approved, 400 = still waiting, 404/409/410/418 = invalid, used, expired or denied, 429 = slow down."""
     return await web.request_json("POST", f"{BASE_URL}/oauth/device/token", headers=_headers(),

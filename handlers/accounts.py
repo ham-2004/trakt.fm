@@ -26,6 +26,28 @@ PRIVACY_HELP = {
 _signing_in: set[int] = set()  # Discord users with a Trakt sign-in waiting
 
 
+def link_button(label: str, url: str) -> discord.ui.View:
+    view = discord.ui.View(timeout=None)
+    view.add_item(discord.ui.Button(style=discord.ButtonStyle.link, label=label, url=url))
+    return view
+
+
+class RevealView(discord.ui.View):
+    """For `.link trakt` typed in a channel: the sign-in link is personal, so only the author can
+    reveal it, privately. Otherwise someone else could approve and link their Trakt to the author."""
+
+    def __init__(self, author_id: int, embed: discord.Embed, link_view: discord.ui.View, expires_in: int):
+        super().__init__(timeout=expires_in)
+        self.author_id, self.embed, self.link_view = author_id, embed, link_view
+
+    @discord.ui.button(label="Get my sign-in link", style=discord.ButtonStyle.primary)
+    async def reveal(self, interaction: discord.Interaction, _):
+        if interaction.user.id != self.author_id:
+            return await interaction.response.send_message("This sign-in link isn't for you. Use `/link trakt`.",
+                                                           ephemeral=True)
+        await interaction.response.send_message(embed=self.embed, view=self.link_view, ephemeral=True)
+
+
 # --- .link trakt (M1: device-code sign-in) ---
 
 async def link_trakt(ctx: commands.Context):
@@ -43,14 +65,29 @@ async def link_trakt(ctx: commands.Context):
         await db.release_sync(user_id)
         return await ctx.send(embed=error_embed("Couldn't reach Trakt. Try again in a minute."), ephemeral=True)
 
-    minutes = code.get("expires_in", 600) // 60
-    await ctx.send(embed=brand_embed(
+    expires_in = code.get("expires_in", 600)
+    expires = f"<t:{int(time.time() + expires_in)}:R>"
+    sign_in = link_button("Sign in with Trakt", trakt_api.activation_url(code))
+    instructions = brand_embed(
         title="Link your Trakt account",
-        description=(f"1. Open **{code['verification_url']}**\n"
-                     f"2. Enter the code **`{code['user_code']}`**\n"
-                     f"3. Approve **{config.BRAND_NAME}**\n\n"
-                     f"I'll link the account you approve with. The code expires in {minutes} minutes.")),
-        ephemeral=True)
+        description=(f"Tap **Sign in with Trakt**, sign in, and approve **{config.BRAND_NAME}**. "
+                     f"Your code (`{code['user_code']}`) is filled in for you.\n\n"
+                     f"This message updates by itself once you've approved. The link expires {expires}."))
+
+    # Slash: one private message that updates in place. Prefix: a public button only the author can use.
+    if ctx.interaction:
+        status = await ctx.send(embed=instructions, view=sign_in, ephemeral=True)
+    else:
+        status = await ctx.send(
+            embed=info_embed(f"{ctx.author.mention}, tap the button to get your private Trakt sign-in link. "
+                             f"It expires {expires}."),
+            view=RevealView(user_id, instructions, sign_in, expires_in))
+
+    async def show(embed: discord.Embed):
+        try:
+            await status.edit(embed=embed, view=None)
+        except discord.HTTPException:
+            await ctx.send(embed=embed, ephemeral=True)
 
     _signing_in.add(user_id)
     try:
@@ -60,23 +97,23 @@ async def link_trakt(ctx: commands.Context):
 
     if not slug or not is_valid_trakt_username(slug):
         await db.release_sync(user_id)
-        return await ctx.send(embed=error_embed("The Trakt sign-in expired or was declined. Run the command again "
-                                                "to get a new code."), ephemeral=True)
+        return await show(error_embed(f"The Trakt sign-in expired or was declined. Run `{config.PREFIX}link trakt` "
+                                      f"to try again.", title="Not linked"))
     try:
         await db.link(user_id, "trakt", slug)
     except AlreadyLinked:
         await db.release_sync(user_id)
-        return await ctx.send(embed=error_embed("That Trakt account is already linked to another Discord user."),
-                              ephemeral=True)
+        return await show(error_embed("That Trakt account is already linked to another Discord user.",
+                                      title="Not linked"))
 
-    await ctx.send(embed=success_embed(
-        f"Linked [{clean(slug)}]({profile_url('trakt', slug)}). Importing your recent history…",
-        title="Trakt linked"))
+    linked = f"Linked [{clean(slug)}]({profile_url('trakt', slug)})"
+    await show(success_embed(f"{linked}. Importing your recent history…", title="Trakt linked"))
     entries = await trakt_api.fetch_new_history(web, slug)
     added = await db.save_history(user_id, slug, entries)
     logger.info("First sync for %s saved %s items", user_id, added)
-    await ctx.send(embed=info_embed(f"Imported {added:,} watches. New ones sync every "
-                                    f"{config.SYNC_INTERVAL_MINUTES} minutes."), ephemeral=True)
+    await show(success_embed(f"{linked} and imported {added:,} watches. New ones sync every "
+                             f"{config.SYNC_INTERVAL_MINUTES} minutes. Try `{config.PREFIX}nw`.",
+                             title="Trakt linked"))
 
 
 async def _wait_for_approval(web, code: dict) -> Optional[str]:
@@ -131,7 +168,7 @@ async def link_letterboxd(ctx: commands.Context, username: Optional[str]):
                      f"2. Run `{config.PREFIX}link lb verify` within {config.CODE_TTL_SECONDS // 60} minutes.\n"
                      f"3. Delete the list once you're linked.\n\n"
                      f"Letterboxd can take a few minutes to show a new list in your feed.")),
-        ephemeral=True)
+        view=link_button("Create list on Letterboxd", "https://letterboxd.com/list/new/"), ephemeral=True)
 
 
 async def verify_letterboxd(ctx: commands.Context):
