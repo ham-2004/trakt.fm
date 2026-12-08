@@ -1,220 +1,90 @@
+"""Letterboxd, read only through each member's public RSS feed.
+
+Profile pages, watchlists and stats need HTML scraping, which Letterboxd blocks for honest clients,
+so they stay off until Letterboxd grants API access (decision on [A12]).
+"""
+import logging
 import re
-import aiohttp
 import xml.etree.ElementTree as ET
-from bs4 import BeautifulSoup
+from typing import NamedTuple, Optional
+from urllib.parse import quote, urlsplit
+
+from api.http import HttpClient
+from utils.validation import is_valid_letterboxd_username
+
+logger = logging.getLogger("primetime.letterboxd")
 
 BASE_URL = "https://letterboxd.com"
-
-# Letterboxd (behind Cloudflare) may block the default aiohttp User-Agent
-LB_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
-    )
-}
-
-RSS_NS = {
-    "letterboxd": "https://letterboxd.com",
-    "tmdb": "https://themoviedb.org",
-}
+NS = {"letterboxd": "https://letterboxd.com", "tmdb": "https://themoviedb.org"}
+POSTER_RE = re.compile(r'<img src="(https://[^"]+)"')
 
 
-def format_stars(rating):
-    """Formats a numeric rating like 3.5 into '★★★½'."""
+class Feed(NamedTuple):
+    slug: str              # Canonical username, from the feed's own link
+    diary: list[dict]      # Newest first
+    list_texts: list[str]  # Title and description of each list in the feed
+
+
+def format_stars(rating) -> Optional[str]:
+    """3.5 -> '★★★½'."""
     if rating is None:
         return None
-    full = "★" * int(rating)
-    half = "½" if rating % 1 else ""
-    return full + half
+    return "★" * int(rating) + ("½" if rating % 1 else "")
 
 
-async def letterboxd_user_exists(username):
-    """Checks if a Letterboxd account exists (and its RSS feed is public)."""
-    url = f"{BASE_URL}/{username}/rss/"
-    async with aiohttp.ClientSession() as session:
-        try:
-            async with session.get(url, headers=LB_HEADERS) as response:
-                return response.status == 200
-        except Exception:
-            return False
+async def get_feed(web: HttpClient, username: str) -> Optional[Feed]:
+    """The member's RSS feed, or None if the account doesn't exist or the feed can't be read."""
+    if not is_valid_letterboxd_username(username):
+        raise ValueError("invalid Letterboxd username")
+    resp = await web.get_text(f"{BASE_URL}/{quote(username, safe='')}/rss/")
+    if not resp or resp.status != 200 or not resp.data:
+        return None
+    return parse_feed(resp.data)
 
 
-async def get_letterboxd_diary(username):
-    """Fetches recent diary entries from the user's RSS feed (~50 latest)."""
-    url = f"{BASE_URL}/{username}/rss/"
-    async with aiohttp.ClientSession() as session:
-        try:
-            async with session.get(url, headers=LB_HEADERS) as response:
-                if response.status != 200:
-                    return None
-                text = await response.text()
-        except Exception as e:
-            print(f"⚠️ Letterboxd RSS Error: {e}")
-            return None
-
+def parse_feed(text: str) -> Optional[Feed]:
     try:
         root = ET.fromstring(text)
-    except ET.ParseError as e:
-        print(f"⚠️ Letterboxd RSS Parse Error: {e}")
+    except ET.ParseError:
+        logger.warning("Unreadable Letterboxd feed")
         return None
 
-    entries = []
-    for item in root.iter("item"):
-        title = item.findtext("letterboxd:filmTitle", namespaces=RSS_NS)
-        watched_date = item.findtext("letterboxd:watchedDate", namespaces=RSS_NS)
-        # The feed also contains created-list items (no filmTitle) and
-        # review-only items without a watched date — skip both.
-        if not title or not watched_date:
-            continue
+    channel = root.find("channel")
+    link = channel.findtext("link") if channel is not None else None
+    slug = urlsplit(link or "").path.strip("/").lower()
+    if not is_valid_letterboxd_username(slug):
+        return None
 
-        rating_text = item.findtext("letterboxd:memberRating", namespaces=RSS_NS)
+    diary, list_texts = [], []
+    for item in root.iter("item"):
+        title = item.findtext("letterboxd:filmTitle", namespaces=NS)
+        if not title:
+            # Lists (and other non-film items) — kept only for ownership codes
+            list_texts.append(f"{item.findtext('title') or ''}\n{item.findtext('description') or ''}")
+            continue
+        watched_date = item.findtext("letterboxd:watchedDate", namespaces=NS)
+        if not watched_date:
+            continue  # Review-only items
+
+        rating_text = item.findtext("letterboxd:memberRating", namespaces=NS)
         try:
             rating = float(rating_text) if rating_text else None
         except ValueError:
             rating = None
+        poster = POSTER_RE.search(item.findtext("description") or "")
 
-        description = item.findtext("description") or ""
-        poster_match = re.search(r'<img src="([^"]+)"', description)
-
-        entries.append({
+        diary.append({
             "title": title,
-            "year": item.findtext("letterboxd:filmYear", namespaces=RSS_NS),
+            "year": item.findtext("letterboxd:filmYear", namespaces=NS),
             "rating": rating,
-            "watched_date": watched_date,  # "YYYY-MM-DD"
-            "rewatch": item.findtext("letterboxd:rewatch", namespaces=RSS_NS) == "Yes",
+            "watched_date": watched_date,
+            "rewatch": item.findtext("letterboxd:rewatch", namespaces=NS) == "Yes",
             "link": item.findtext("link"),
-            "tmdb_id": item.findtext("tmdb:movieId", namespaces=RSS_NS),
-            "poster_url": poster_match.group(1) if poster_match else None,
+            "tmdb_id": item.findtext("tmdb:movieId", namespaces=NS),
+            "poster_url": poster.group(1) if poster else None,
         })
-
-    return entries
-
-
-async def get_letterboxd_profile_stats(username):
-    """Scrapes profile stats (films, this year, lists, followers...) from the profile page."""
-    url = f"{BASE_URL}/{username}/"
-    async with aiohttp.ClientSession() as session:
-        try:
-            async with session.get(url, headers=LB_HEADERS) as response:
-                if response.status != 200:
-                    return None
-                html = await response.text()
-        except Exception as e:
-            print(f"⚠️ Letterboxd Profile Error: {e}")
-            return None
-
-    try:
-        soup = BeautifulSoup(html, "html.parser")
-
-        # Stats keyed by their label text so a reordering on the page doesn't break us
-        stats = {}
-        for block in soup.select("h4.profile-statistic"):
-            value = block.select_one("span.value")
-            definition = block.select_one("span.definition")
-            if value and definition:
-                stats[definition.get_text(strip=True).lower()] = value.get_text(strip=True)
-
-        avatar = None
-        og_image = soup.select_one('meta[property="og:image"]')
-        if og_image:
-            avatar = og_image.get("content")
-        if not avatar:
-            avatar_img = soup.select_one("div.profile-avatar img")
-            if avatar_img:
-                avatar = avatar_img.get("src")
-
-        display_name = None
-        og_title = soup.select_one('meta[property="og:title"]')
-        if og_title:
-            display_name = og_title.get("content")
-            if display_name:
-                # og:title is "Name’s profile"
-                display_name = re.sub(r"[’']s profile$", "", display_name).strip()
-
-        location = None
-        location_el = soup.select_one("div.profile-metadata .metadatum .label")
-        if location_el:
-            location = location_el.get_text(strip=True)
-
-        return {
-            "films": stats.get("films"),
-            "this_year": stats.get("this year"),
-            "lists": stats.get("lists"),
-            "following": stats.get("following"),
-            "followers": stats.get("followers"),
-            "avatar": avatar,
-            "display_name": display_name,
-            "location": location,
-        }
-    except Exception as e:
-        print(f"⚠️ Letterboxd Profile Parse Error: {e}")
-        return None
+    return Feed(slug, diary, list_texts)
 
 
-async def get_letterboxd_watchlist(username, max_pages=5):
-    """Scrapes the user's watchlist pages. Returns [{'title', 'year', 'slug'}, ...]."""
-    films = []
-    async with aiohttp.ClientSession() as session:
-        for page in range(1, max_pages + 1):
-            url = f"{BASE_URL}/{username}/watchlist/page/{page}/"
-            try:
-                async with session.get(url, headers=LB_HEADERS) as response:
-                    if response.status != 200:
-                        break
-                    html = await response.text()
-            except Exception as e:
-                print(f"⚠️ Letterboxd Watchlist Error: {e}")
-                break
-
-            soup = BeautifulSoup(html, "html.parser")
-            posters = soup.select("li.griditem div.react-component[data-item-slug]")
-            if not posters:
-                # Older grid markup, kept as fallback
-                posters = soup.select("li.poster-container div.film-poster[data-film-slug]")
-            if not posters:
-                break
-
-            for poster in posters:
-                slug = poster.get("data-item-slug") or poster.get("data-film-slug")
-                name = poster.get("data-item-name")
-                if not name:
-                    img = poster.select_one("img")
-                    name = img.get("alt") if img else None
-                if not name or not slug:
-                    continue
-
-                # data-item-name looks like "Film Title (2026)"
-                match = re.match(r"^(.*?)\s*\((\d{4})\)$", name)
-                if match:
-                    title, year = match.group(1), match.group(2)
-                else:
-                    title, year = name, None
-
-                films.append({"title": title, "year": year, "slug": slug})
-
-    return films
-
-
-async def get_letterboxd_film_poster(slug):
-    """Fetches the poster URL for a film slug from the film page's JSON-LD.
-
-    The watchlist HTML only has placeholder posters (real ones are injected
-    client-side) and the old ajax poster endpoint is gone, so we read the
-    schema.org metadata on the film page instead.
-    """
-    url = f"{BASE_URL}/film/{slug}/"
-    async with aiohttp.ClientSession() as session:
-        try:
-            async with session.get(url, headers=LB_HEADERS) as response:
-                if response.status != 200:
-                    return None
-                html = await response.text()
-        except Exception as e:
-            print(f"⚠️ Letterboxd Poster Error: {e}")
-            return None
-
-    # JSON-LD "image" is the true 2:3 poster; og:image is a landscape crop
-    match = re.search(r'"image":"(https://a\.ltrbxd\.com/[^"]+)"', html)
-    if match and "empty-poster" not in match.group(1):
-        return match.group(1)
-    return None
+def feed_has_code(feed: Feed, code: str) -> bool:
+    return any(code.lower() in text.lower() for text in feed.list_texts)
