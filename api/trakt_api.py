@@ -24,6 +24,14 @@ def _headers(access_token: Optional[str] = None) -> dict:
     return headers
 
 
+def _client(**fields) -> dict:
+    """OAuth body fields; the secret is sent only for apps that have one."""
+    body = {"client_id": config.TRAKT_API_KEY, **fields}
+    if config.TRAKT_CLIENT_SECRET:
+        body["client_secret"] = config.TRAKT_CLIENT_SECRET
+    return body
+
+
 def _user_url(username: str, *path: str) -> str:
     if not is_valid_trakt_username(username):
         raise ValueError("invalid Trakt username")
@@ -132,11 +140,8 @@ async def request_device_code(web: HttpClient) -> Optional[dict]:
 
 async def poll_device_token(web: HttpClient, device_code: str) -> Optional[Response]:
     """200 = approved, 400 = still waiting, 404/409/410/418 = invalid, used, expired or denied, 429 = slow down."""
-    return await web.request_json("POST", f"{BASE_URL}/oauth/device/token", headers=_headers(), json={
-        "code": device_code,
-        "client_id": config.TRAKT_API_KEY,
-        "client_secret": config.TRAKT_CLIENT_SECRET,
-    }, limiter=web.trakt_limiter, retries=0)
+    return await web.request_json("POST", f"{BASE_URL}/oauth/device/token", headers=_headers(),
+                                  json=_client(code=device_code), limiter=web.trakt_limiter, retries=0)
 
 
 async def get_signed_in_slug(web: HttpClient, access_token: str) -> Optional[str]:
@@ -148,8 +153,5 @@ async def get_signed_in_slug(web: HttpClient, access_token: str) -> Optional[str
 
 async def revoke_token(web: HttpClient, access_token: str):
     """We only need the username, so the token is thrown away straight after sign-in."""
-    await web.request_json("POST", f"{BASE_URL}/oauth/revoke", headers=_headers(), json={
-        "token": access_token,
-        "client_id": config.TRAKT_API_KEY,
-        "client_secret": config.TRAKT_CLIENT_SECRET,
-    }, limiter=web.trakt_limiter, retries=0)
+    await web.request_json("POST", f"{BASE_URL}/oauth/revoke", headers=_headers(),
+                           json=_client(token=access_token), limiter=web.trakt_limiter, retries=0)

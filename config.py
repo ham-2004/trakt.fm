@@ -13,13 +13,12 @@ BRAND_FOOTER = "primetime"
 # --- Secrets (from .env) ---
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "")
 TRAKT_API_KEY = os.getenv("TRAKT_API_KEY", "")  # The Trakt app's Client ID
-TRAKT_CLIENT_SECRET = os.getenv("TRAKT_CLIENT_SECRET", "")  # Only used to finish the device-code sign-in
+TRAKT_CLIENT_SECRET = os.getenv("TRAKT_CLIENT_SECRET", "")  # Optional: PKCE-only Trakt apps have none
 TMDB_TOKEN = os.getenv("TMDB_TOKEN", "")  # TMDB v4 "API Read Access Token"
 
 REQUIRED_SETTINGS = {
     "DISCORD_TOKEN": DISCORD_TOKEN,
     "TRAKT_API_KEY": TRAKT_API_KEY,
-    "TRAKT_CLIENT_SECRET": TRAKT_CLIENT_SECRET,
     "TMDB_TOKEN": TMDB_TOKEN,
 }
 
