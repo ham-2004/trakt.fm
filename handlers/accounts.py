@@ -1,0 +1,226 @@
+"""Accounts and data: .link, .unlink, .privacy, .forget"""
+import asyncio
+import logging
+import secrets
+import time
+from typing import Optional
+
+import discord
+from discord.ext import commands
+
+import config
+from api import letterboxd_api, trakt_api
+from database.database import PRIVACY_LEVELS, AlreadyLinked
+from handlers.common import profile_url
+from utils.embeds import brand_embed, clean, error_embed, info_embed, success_embed
+from utils.validation import is_valid_letterboxd_username, is_valid_trakt_username
+
+logger = logging.getLogger("primetime.accounts")
+
+PRIVACY_HELP = {
+    "public": "Anyone can see your watching, including people who only share DMs with the bot.",
+    "server": "Only people in a server you share with the bot can see your watching.",
+    "private": "Only you can see your watching. You're hidden from leaderboards.",
+}
+
+_signing_in: set[int] = set()  # Discord users with a Trakt sign-in waiting
+
+
+# --- .link trakt (M1: device-code sign-in) ---
+
+async def link_trakt(ctx: commands.Context):
+    db, web, user_id = ctx.bot.db, ctx.bot.web, ctx.author.id
+    if user_id in _signing_in:
+        return await ctx.send(embed=info_embed("You already have a Trakt sign-in waiting. Finish that one first."),
+                              ephemeral=True)
+    wait = await db.claim_sync(user_id, config.RESYNC_COOLDOWN_SECONDS)
+    if wait:
+        return await ctx.send(embed=info_embed(
+            f"You linked Trakt recently. You can link again in {int(wait // 60) + 1} minutes."), ephemeral=True)
+
+    code = await trakt_api.request_device_code(web)
+    if not code:
+        await db.release_sync(user_id)
+        return await ctx.send(embed=error_embed("Couldn't reach Trakt. Try again in a minute."), ephemeral=True)
+
+    minutes = code.get("expires_in", 600) // 60
+    await ctx.send(embed=brand_embed(
+        title="Link your Trakt account",
+        description=(f"1. Open **{code['verification_url']}**\n"
+                     f"2. Enter the code **`{code['user_code']}`**\n"
+                     f"3. Approve **{config.BRAND_NAME}**\n\n"
+                     f"I'll link the account you approve with. The code expires in {minutes} minutes.")),
+        ephemeral=True)
+
+    _signing_in.add(user_id)
+    try:
+        slug = await _wait_for_approval(web, code)
+    finally:
+        _signing_in.discard(user_id)
+
+    if not slug or not is_valid_trakt_username(slug):
+        await db.release_sync(user_id)
+        return await ctx.send(embed=error_embed("The Trakt sign-in expired or was declined. Run the command again "
+                                                "to get a new code."), ephemeral=True)
+    try:
+        await db.link(user_id, "trakt", slug)
+    except AlreadyLinked:
+        await db.release_sync(user_id)
+        return await ctx.send(embed=error_embed("That Trakt account is already linked to another Discord user."),
+                              ephemeral=True)
+
+    await ctx.send(embed=success_embed(
+        f"Linked [{clean(slug)}]({profile_url('trakt', slug)}). Importing your recent history…",
+        title="Trakt linked"))
+    entries = await trakt_api.fetch_new_history(web, slug)
+    added = await db.save_history(user_id, slug, entries)
+    logger.info("First sync for %s saved %s items", user_id, added)
+    await ctx.send(embed=info_embed(f"Imported {added:,} watches. New ones sync every "
+                                    f"{config.SYNC_INTERVAL_MINUTES} minutes."), ephemeral=True)
+
+
+async def _wait_for_approval(web, code: dict) -> Optional[str]:
+    """Polls Trakt until the user approves, declines or the code expires. Returns their slug."""
+    interval = code.get("interval", 5)
+    deadline = time.monotonic() + code.get("expires_in", 600)
+    while time.monotonic() < deadline:
+        await asyncio.sleep(interval)
+        resp = await trakt_api.poll_device_token(web, code["device_code"])
+        if resp is None or resp.status == 400:  # Network blip, or still waiting
+            continue
+        if resp.status == 429:
+            interval += 1
+            continue
+        if resp.status != 200 or not resp.data:
+            return None  # 404 invalid, 409 used, 410 expired, 418 declined
+        token = resp.data.get("access_token")
+        try:
+            return await trakt_api.get_signed_in_slug(web, token)
+        finally:
+            await trakt_api.revoke_token(web, token)
+    return None
+
+
+# --- .link lb (M1: one-time code in a public list) ---
+
+async def link_letterboxd(ctx: commands.Context, username: Optional[str]):
+    if not username:
+        return await ctx.send(embed=info_embed(f"Usage: `{config.PREFIX}link lb <username>`, "
+                                               f"then `{config.PREFIX}link lb verify`."))
+    if username.lower() == "verify":
+        return await verify_letterboxd(ctx)
+    if not is_valid_letterboxd_username(username):
+        return await ctx.send(embed=error_embed("That isn't a valid Letterboxd username "
+                                                "(letters, numbers and underscores, up to 15)."))
+    db, user_id = ctx.bot.db, ctx.author.id
+    async with ctx.typing():
+        feed = await letterboxd_api.get_feed(ctx.bot.web, username)
+    if not feed:
+        return await ctx.send(embed=error_embed(f"Couldn't find a public Letterboxd profile called "
+                                                f"**{clean(username)}**."))
+    owner = await db.owner_of("letterboxd", feed.slug)
+    if owner is not None and owner != user_id:
+        return await ctx.send(embed=error_embed("That Letterboxd account is already linked to another Discord user."))
+
+    code = f"primetime-{secrets.token_hex(3)}"
+    await db.put_code(user_id, "letterboxd", feed.slug, code, config.CODE_TTL_SECONDS)
+    await ctx.send(embed=brand_embed(
+        title="Prove it's your Letterboxd",
+        description=(f"1. On Letterboxd, signed in as **{clean(feed.slug)}**, create a **public list** named "
+                     f"**`{code}`** (add any one film).\n"
+                     f"2. Run `{config.PREFIX}link lb verify` within {config.CODE_TTL_SECONDS // 60} minutes.\n"
+                     f"3. Delete the list once you're linked.\n\n"
+                     f"Letterboxd can take a few minutes to show a new list in your feed.")),
+        ephemeral=True)
+
+
+async def verify_letterboxd(ctx: commands.Context):
+    db, user_id = ctx.bot.db, ctx.author.id
+    pending = await db.get_code(user_id, "letterboxd")
+    if not pending:
+        return await ctx.send(embed=error_embed(f"No code waiting, or it expired. Start with "
+                                                f"`{config.PREFIX}link lb <username>`."))
+    username, code = pending
+    async with ctx.typing():
+        feed = await letterboxd_api.get_feed(ctx.bot.web, username)
+    if not feed or not letterboxd_api.feed_has_code(feed, code):
+        return await ctx.send(embed=info_embed(
+            f"I can't see a list named `{code}` on **{clean(username)}**'s feed yet. If you just made it, "
+            f"give Letterboxd a few minutes and try again."))
+    try:
+        await db.link(user_id, "letterboxd", feed.slug)
+    except AlreadyLinked:
+        return await ctx.send(embed=error_embed("That Letterboxd account is already linked to another Discord user."))
+    await ctx.send(embed=success_embed(
+        f"Linked [{clean(feed.slug)}]({profile_url('letterboxd', feed.slug)}). You can delete the `{code}` list now.",
+        title="Letterboxd linked"))
+
+
+async def link(ctx: commands.Context, service: str, username: Optional[str] = None):
+    if service == "trakt":
+        await link_trakt(ctx)
+    else:
+        await link_letterboxd(ctx, username)
+
+
+# --- .unlink, .privacy, .forget (M4, M6) ---
+
+async def unlink(ctx: commands.Context, source: Optional[str] = None):
+    services = {"trakt": ["trakt"], "lb": ["letterboxd"]}.get(source, ["trakt", "letterboxd"])
+    removed = []
+    for service in services:
+        username = await ctx.bot.db.unlink(ctx.author.id, service)
+        if username:
+            removed.append(f"{'Letterboxd' if service == 'letterboxd' else 'Trakt'} (**{clean(username)}**)")
+    if not removed:
+        return await ctx.send(embed=info_embed("Nothing to unlink."))
+    await ctx.send(embed=success_embed(f"Unlinked {' and '.join(removed)} and deleted the saved history.",
+                                       title="Unlinked"))
+
+
+async def privacy(ctx: commands.Context, level: Optional[str] = None):
+    if level is None:
+        links = await ctx.bot.db.get_links(ctx.author.id)
+        current = links.privacy if links else "server"
+        options = "\n".join(f"`{config.PREFIX}privacy {name}` · {text}" for name, text in PRIVACY_HELP.items())
+        return await ctx.send(embed=info_embed(f"Yours is **{current}**. {PRIVACY_HELP[current]}\n\n{options}",
+                                               title="Privacy"), ephemeral=True)
+    if level not in PRIVACY_LEVELS:
+        return await ctx.send(embed=error_embed("Choose `public`, `server` or `private`."))
+    await ctx.bot.db.set_privacy(ctx.author.id, level)
+    await ctx.send(embed=success_embed(f"Privacy set to **{level}**. {PRIVACY_HELP[level]}", title="Privacy"),
+                   ephemeral=True)
+
+
+class ForgetView(discord.ui.View):
+    def __init__(self, author_id: int):
+        super().__init__(timeout=60)
+        self.author_id = author_id
+        self.confirmed = False
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("This button isn't for you.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Delete everything", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, _):
+        await interaction.client.db.forget(self.author_id)
+        self.confirmed = True
+        self.stop()
+        await interaction.response.edit_message(
+            embed=success_embed("Everything the bot held on you is gone: links, history, privacy setting and "
+                                "pending codes.", title="Forgotten"), view=None)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, _):
+        self.stop()
+        await interaction.response.edit_message(embed=info_embed("Nothing was deleted."), view=None)
+
+
+async def forget(ctx: commands.Context):
+    await ctx.send(embed=brand_embed(
+        title="Delete all your data?",
+        description="This removes your linked accounts, saved watch history, privacy setting and any pending "
+                    "codes. It can't be undone."), view=ForgetView(ctx.author.id), ephemeral=True)

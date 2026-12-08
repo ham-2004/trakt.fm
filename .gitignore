@@ -1,8 +1,12 @@
-/image_cache/
-/trakt_history.db
-/database/trakt_history.db
+# Secrets and data: never commit these
 .env
+*.db*
 users.json
-.venv
-/bot.log
+bot.log*
+
+# Local
+.venv/
+__pycache__/
+.pytest_cache/
 .idea/
+/image_cache/
