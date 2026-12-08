@@ -1,5 +1,6 @@
 """Trakt API. Every call goes through the shared limiter, and usernames are validated and URL-encoded."""
 import logging
+import time
 from datetime import datetime
 from typing import Optional
 from urllib.parse import quote
@@ -38,8 +39,21 @@ def _user_url(username: str, *path: str) -> str:
     return "/".join([BASE_URL, "users", quote(username, safe=""), *path])
 
 
+# Trakt's CDN caches each exact URL for up to an hour, so a user's history could be an hour old.
+# A value that changes every minute keeps user data at most a minute stale while still letting
+# repeat requests within the minute share Trakt's cache.
+FRESHNESS_SECONDS = 60
+
+
+def fresh_params(url: str, params=None) -> dict:
+    params = dict(params or {})
+    if "/users/" in url:
+        params["fresh"] = int(time.time() // FRESHNESS_SECONDS)
+    return params
+
+
 async def _get(web: HttpClient, url: str, params=None, access_token=None) -> Optional[Response]:
-    return await web.request_json("GET", url, headers=_headers(access_token), params=params,
+    return await web.request_json("GET", url, headers=_headers(access_token), params=fresh_params(url, params),
                                   limiter=web.trakt_limiter)
 
 

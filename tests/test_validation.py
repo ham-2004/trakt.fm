@@ -47,3 +47,9 @@ def test_embed_text_cannot_inject_links_or_pings():
     assert "https://" not in cleaned
     assert "**" not in cleaned.replace("\\*", "")
     assert "@everyone" not in cleaned
+
+
+def test_user_requests_dodge_trakts_hour_long_cache():
+    params = trakt_api.fresh_params("https://api.trakt.tv/users/sean/history/movies", {"page": 1, "limit": 20})
+    assert params["page"] == 1 and isinstance(params["fresh"], int)
+    assert "fresh" not in trakt_api.fresh_params("https://api.trakt.tv/movies/trending", {"limit": 5})
