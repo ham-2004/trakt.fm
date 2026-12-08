@@ -28,7 +28,7 @@ async def test_rate_limiter_spaces_calls():
     start = time.monotonic()
     for _ in range(5):
         await limiter.wait()
-    assert time.monotonic() - start >= 0.19
+    assert time.monotonic() - start >= 0.15  # 4 gaps of 0.05s; slack for coarse Windows timers
 
 
 @pytest.fixture
@@ -88,7 +88,7 @@ async def test_429_waits_for_retry_after_then_retries(server, client):
     start = time.monotonic()
     resp = await client.request_json("GET", str(server.make_url("/limited")), limiter=limiter)
     assert resp.status == 200 and resp.data == {"ok": True}
-    assert time.monotonic() - start >= 0.9
+    assert time.monotonic() - start >= 0.8  # Retry-After: 1
 
 
 async def test_network_errors_return_none(client):

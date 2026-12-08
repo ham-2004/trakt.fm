@@ -15,17 +15,17 @@ class AdminCog(commands.Cog):
                 extension = f"cogs.{extension}"
 
             await self.bot.reload_extension(extension)
-            await ctx.send(f"✅ Successfully reloaded `{extension}`!")
+            await ctx.send(f"Reloaded `{extension}`.")
 
         except commands.ExtensionNotLoaded:
             try:
                 await self.bot.load_extension(extension)
-                await ctx.send(f"✅ Successfully loaded new extension `{extension}`!")
+                await ctx.send(f"Loaded `{extension}`.")
             except Exception as e:
-                await ctx.send(f"❌ Failed to load `{extension}`: ```py\n{e}```")
+                await ctx.send(f"Failed to load `{extension}`: ```py\n{e}```")
 
         except Exception as e:
-            await ctx.send(f"❌ Failed to reload `{extension}`: ```py\n{e}```")
+            await ctx.send(f"Failed to reload `{extension}`: ```py\n{e}```")
 
     @commands.command(name="sync", hidden=True)
     @commands.guild_only()
@@ -51,7 +51,7 @@ class AdminCog(commands.Cog):
                 synced = await ctx.bot.tree.sync()
 
             await ctx.send(
-                f"✅ Synced {len(synced)} commands {'globally' if spec is None else 'to the current guild.'}"
+                f"Synced {len(synced)} commands {'globally' if spec is None else 'to the current guild.'}"
             )
             return
 
@@ -64,7 +64,7 @@ class AdminCog(commands.Cog):
             else:
                 ret += 1
 
-        await ctx.send(f"✅ Synced the tree to {ret}/{len(guilds)} servers.")
+        await ctx.send(f"Synced the tree to {ret}/{len(guilds)} servers.")
 
 
 async def setup(bot):

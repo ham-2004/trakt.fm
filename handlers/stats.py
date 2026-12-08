@@ -1,22 +1,63 @@
 """Numbers: .card, .vs, .board, .trending"""
+import asyncio
+from typing import NamedTuple, Optional
+
 from discord.ext import commands
 
 from api import trakt_api
 from handlers.activity import letterboxd_off_embed, load_failed
-from handlers.common import media_title, profile_url, resolve, set_author, trakt_url
+from handlers.common import media_title, profile_url, resolve, trakt_url
 from utils.embeds import brand_embed, clean, error_embed, info_embed
 
 RANKS = [(365, "Screen Royalty"), (150, "Dedicated Cinephile"), (50, "Couch Potato"),
          (10, "Popcorn Enthusiast"), (0, "Casual Viewer")]
 
 
-def watch_days(stats: dict) -> float:
-    minutes = (stats.get("movies") or {}).get("minutes", 0) + (stats.get("episodes") or {}).get("minutes", 0)
-    return round(minutes / 1440, 1)
+class Summary(NamedTuple):
+    movies: int
+    episodes: int
+    movie_minutes: int
+    episode_minutes: int
+    time_complete: bool  # False when the minutes only cover the history we've saved so far
+    ratings: int
+    followers: int
+    following: int
+
+    @property
+    def days(self) -> float:
+        return round((self.movie_minutes + self.episode_minutes) / 1440, 1)
+
+
+async def trakt_summary(ctx, username: str) -> Optional[Summary]:
+    """Counts come from Trakt's list totals, which are always current. Trakt's /stats endpoint returns
+    zeros for many accounts, so watch time falls back to the runtimes of the saved history."""
+    web, db = ctx.bot.web, ctx.bot.db
+    stats, movies, episodes, ratings, followers, following = await asyncio.gather(
+        trakt_api.get_stats(web, username),
+        trakt_api.count(web, username, "history", "movies"),
+        trakt_api.count(web, username, "history", "episodes"),
+        trakt_api.count(web, username, "ratings"),
+        trakt_api.count(web, username, "followers"),
+        trakt_api.count(web, username, "following"))
+    if movies is None or episodes is None:
+        return None
+
+    saved_movies, saved_episodes, movie_minutes, episode_minutes = await db.watch_totals(username)
+    complete = saved_movies >= movies and saved_episodes >= episodes
+    if stats and stats.get("total_minutes"):
+        movie_minutes = (stats.get("movies") or {}).get("minutes", 0)
+        episode_minutes = (stats.get("episodes") or {}).get("minutes", 0)
+        complete = True
+    return Summary(movies, episodes, movie_minutes, episode_minutes, complete,
+                   ratings or 0, followers or 0, following or 0)
 
 
 def rank_for(days: float) -> str:
     return next(name for floor, name in RANKS if days > floor or floor == 0)
+
+
+def hours(minutes: int, complete: bool) -> str:
+    return f"{round(minutes / 60):,}{'' if complete else '+'} h"
 
 
 async def card(ctx: commands.Context, source=None, member=None):
@@ -26,24 +67,22 @@ async def card(ctx: commands.Context, source=None, member=None):
     if not target:
         return
     async with ctx.typing():
-        stats = await trakt_api.get_stats(ctx.bot.web, target.username)
-        if stats is None:
-            return await ctx.send(embed=load_failed("trakt"))
-        movies, episodes = await ctx.bot.db.counts(target.username)
+        summary = await trakt_summary(ctx, target.username)
+    if summary is None:
+        return await ctx.send(embed=load_failed("trakt"))
 
-    days = watch_days(stats)
-    movie_hours = round((stats.get("movies") or {}).get("minutes", 0) / 60)
-    episode_hours = round((stats.get("episodes") or {}).get("minutes", 0) / 60)
-    network = stats.get("network") or {}
-
-    embed = brand_embed(description=f"🏆 **{rank_for(days)}** · {days:,} days watched")
-    set_author(embed, "Stats", target.user, profile_url("trakt", target.username))
+    s = summary
+    days = f"{s.days:,}{'' if s.time_complete else '+'}"
+    embed = brand_embed(description=f"**{days} days** watched · {rank_for(s.days)}")
+    embed.set_author(name=target.user.display_name, icon_url=target.user.display_avatar.url,
+                     url=profile_url("trakt", target.username))
     embed.set_thumbnail(url=target.user.display_avatar.url)
-    embed.add_field(name="Library", value=(f"🎬 {movies:,} movies · {movie_hours:,} h\n"
-                                           f"📺 {episodes:,} episodes · {episode_hours:,} h"), inline=False)
-    embed.add_field(name="On Trakt", value=(f"⭐ {(stats.get('ratings') or {}).get('total', 0):,} ratings · "
-                                            f"👥 {network.get('followers', 0):,} followers · "
-                                            f"{network.get('following', 0):,} following"), inline=False)
+    embed.add_field(name="Movies", value=f"{s.movies:,}\n{hours(s.movie_minutes, s.time_complete)}")
+    embed.add_field(name="Episodes", value=f"{s.episodes:,}\n{hours(s.episode_minutes, s.time_complete)}")
+    embed.add_field(name="Ratings", value=f"{s.ratings:,}")
+    embed.add_field(name="Followers", value=f"{s.followers:,}")
+    embed.add_field(name="Following", value=f"{s.following:,}")
+    embed.add_field(name="Trakt", value=f"[{clean(target.username)}]({profile_url('trakt', target.username)})")
     await ctx.send(embed=embed)
 
 
@@ -57,26 +96,22 @@ async def versus(ctx: commands.Context, member):
     if not them:
         return
     async with ctx.typing():
-        mine = await trakt_api.get_stats(ctx.bot.web, me.username)
-        theirs = await trakt_api.get_stats(ctx.bot.web, them.username)
+        mine, theirs = await asyncio.gather(trakt_summary(ctx, me.username), trakt_summary(ctx, them.username))
     if mine is None or theirs is None:
         return await ctx.send(embed=load_failed("trakt"))
 
-    def column(stats):
-        return (f"🎬 {(stats.get('movies') or {}).get('watched', 0):,} movies\n"
-                f"📺 {(stats.get('shows') or {}).get('watched', 0):,} shows\n"
-                f"🎞️ {(stats.get('episodes') or {}).get('watched', 0):,} episodes\n"
-                f"⌛ {watch_days(stats):,} days")
+    def column(s: Summary) -> str:
+        return (f"Movies **{s.movies:,}**\nEpisodes **{s.episodes:,}**\n"
+                f"Days **{s.days:,}{'' if s.time_complete else '+'}**")
 
-    a, b = watch_days(mine), watch_days(theirs)
     a_name, b_name = clean(ctx.author.display_name), clean(member.display_name)
-    if a == b:
-        verdict = "🤝 Dead even."
+    if mine.days == theirs.days:
+        verdict = "Dead even."
     else:
-        leader = a_name if a > b else b_name
-        verdict = f"👑 **{leader}** leads by **{abs(a - b):.1f}** days."
+        leader = a_name if mine.days > theirs.days else b_name
+        verdict = f"**{leader}** leads by **{abs(mine.days - theirs.days):.1f}** days."
 
-    embed = brand_embed(title="⚔️ Watch-off", description=verdict)
+    embed = brand_embed(title=f"{a_name} vs {b_name}", description=verdict)
     embed.add_field(name=ctx.author.display_name, value=column(mine), inline=True)
     embed.add_field(name=member.display_name, value=column(theirs), inline=True)
     await ctx.send(embed=embed)
@@ -92,13 +127,10 @@ async def board(ctx: commands.Context):
         return await ctx.send(embed=info_embed("Nobody here has linked Trakt yet. Use `.link trakt` to be first."))
     rows.sort(key=lambda r: r.movies + r.shows, reverse=True)
 
-    medals = ["🥇", "🥈", "🥉"]
-    lines = []
-    for index, row in enumerate(rows[:10]):
-        place = medals[index] if index < 3 else f"`{index + 1}.`"
-        lines.append(f"{place} <@{row.discord_id}> · **{row.movies + row.shows:,}** "
-                     f"(🎬 {row.movies:,} · 📺 {row.shows:,})")
-    embed = brand_embed(title=f"🏆 {clean(guild.name)} leaderboard", description="\n".join(lines))
+    lines = [f"`{index:>2}.` <@{row.discord_id}> · **{row.movies + row.shows:,}** plays "
+             f"({row.movies:,} movies, {row.shows:,} episodes)"
+             for index, row in enumerate(rows[:10], 1)]
+    embed = brand_embed(title=f"{clean(guild.name)} leaderboard", description="\n".join(lines))
     await ctx.send(embed=embed)
 
 
@@ -115,5 +147,5 @@ async def trending(ctx: commands.Context):
         kind, item = media
         url = trakt_url(kind, item)
         title = f"[{media_title(item)}]({url})" if url else media_title(item)
-        lines.append(f"`{index}.` {'🎬' if kind == 'movie' else '📺'} {title} · {entry.get('watchers', 0):,} watching")
-    await ctx.send(embed=brand_embed(title="🔥 Trending on Trakt", description="\n".join(lines)))
+        lines.append(f"`{index}.` {title} · {kind} · {entry.get('watchers', 0):,} watching")
+    await ctx.send(embed=brand_embed(title="Trending on Trakt", description="\n".join(lines)))

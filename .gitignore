@@ -3,6 +3,7 @@
 *.db*
 users.json
 bot.log*
+bot-console.txt
 
 # Local
 .venv/

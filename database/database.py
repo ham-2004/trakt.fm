@@ -7,7 +7,7 @@ import aiosqlite
 
 logger = logging.getLogger("primetime.db")
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 PRIVACY_LEVELS = ("public", "server", "private")
 DEFAULT_PRIVACY = "server"
 SERVICE_COLUMNS = {"trakt": "trakt_username", "letterboxd": "letterboxd_username"}
@@ -32,7 +32,8 @@ CREATE TABLE IF NOT EXISTS shows (
     season INTEGER,
     episode INTEGER,
     watched_at TEXT,
-    trakt_id INTEGER UNIQUE
+    trakt_id INTEGER UNIQUE,
+    runtime INTEGER                -- minutes; NULL until known
 );
 
 CREATE TABLE IF NOT EXISTS movies (
@@ -41,7 +42,8 @@ CREATE TABLE IF NOT EXISTS movies (
     title TEXT,
     year INTEGER,
     watched_at TEXT,
-    trakt_id INTEGER UNIQUE
+    trakt_id INTEGER UNIQUE,
+    runtime INTEGER                -- minutes; NULL until known
 );
 
 CREATE TABLE IF NOT EXISTS pending_codes (
@@ -106,6 +108,10 @@ class Database:
             await self.conn.executescript("DROP TABLE users; DELETE FROM shows; DELETE FROM movies;")
 
         await self.conn.executescript(SCHEMA)
+        for table in ("movies", "shows"):  # Version 3 added runtimes
+            columns = [row[1] async for row in await self.conn.execute(f"PRAGMA table_info({table})")]
+            if "runtime" not in columns:
+                await self.conn.execute(f"ALTER TABLE {table} ADD COLUMN runtime INTEGER")
         await self.conn.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
         await self.conn.commit()
 
@@ -206,19 +212,26 @@ class Database:
             if not watched_at or trakt_id is None:
                 continue
             if isinstance(entry.get("movie"), dict):
-                movie = entry["movie"]
+                movie, table = entry["movie"], "movies"
+                runtime = movie.get("runtime")
                 cursor = await self.conn.execute(
-                    "INSERT OR IGNORE INTO movies (username, title, year, watched_at, trakt_id) VALUES (?, ?, ?, ?, ?)",
-                    (username, movie.get("title"), movie.get("year"), watched_at, trakt_id))
-            elif isinstance(entry.get("episode"), dict):
-                show, episode = entry.get("show") or {}, entry["episode"]
-                cursor = await self.conn.execute(
-                    "INSERT OR IGNORE INTO shows (username, title, season, episode, watched_at, trakt_id) "
+                    "INSERT OR IGNORE INTO movies (username, title, year, watched_at, trakt_id, runtime) "
                     "VALUES (?, ?, ?, ?, ?, ?)",
-                    (username, show.get("title"), episode.get("season"), episode.get("number"), watched_at, trakt_id))
+                    (username, movie.get("title"), movie.get("year"), watched_at, trakt_id, runtime))
+            elif isinstance(entry.get("episode"), dict):
+                show, episode, table = entry.get("show") or {}, entry["episode"], "shows"
+                runtime = episode.get("runtime")
+                cursor = await self.conn.execute(
+                    "INSERT OR IGNORE INTO shows (username, title, season, episode, watched_at, trakt_id, runtime) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (username, show.get("title"), episode.get("season"), episode.get("number"), watched_at, trakt_id,
+                     runtime))
             else:
                 continue
             added += cursor.rowcount
+            if not cursor.rowcount and runtime is not None:
+                await self.conn.execute(f"UPDATE {table} SET runtime = ? WHERE trakt_id = ? AND runtime IS NULL",
+                                        (runtime, trakt_id))
             newest = max(newest or watched_at, watched_at)
         if newest:
             await self.conn.execute(
@@ -235,6 +248,22 @@ class Database:
         movies = await (await self.conn.execute("SELECT COUNT(*) FROM movies WHERE username = ?", (username,))).fetchone()
         shows = await (await self.conn.execute("SELECT COUNT(*) FROM shows WHERE username = ?", (username,))).fetchone()
         return movies[0], shows[0]
+
+    async def watch_totals(self, username: str) -> tuple[int, int, int, int]:
+        """(movies, episodes, movie minutes, episode minutes) from saved history."""
+        totals = []
+        for table in ("movies", "shows"):
+            row = await (await self.conn.execute(
+                f"SELECT COUNT(*), COALESCE(SUM(runtime), 0) FROM {table} WHERE username = ?", (username,))).fetchone()
+            totals.append(row)
+        (movies, movie_minutes), (episodes, episode_minutes) = totals
+        return movies, episodes, movie_minutes, episode_minutes
+
+    async def missing_runtimes(self, username: str) -> int:
+        row = await (await self.conn.execute(
+            "SELECT (SELECT COUNT(*) FROM movies WHERE username = ? AND runtime IS NULL) + "
+            "(SELECT COUNT(*) FROM shows WHERE username = ? AND runtime IS NULL)", (username, username))).fetchone()
+        return row[0]
 
     async def board_candidates(self) -> list[BoardRow]:
         """Every Trakt-linked user who hasn't chosen private, with their counts."""

@@ -69,7 +69,7 @@ async def get_history(web: HttpClient, username: str, kind: Optional[str] = None
                       limit: int = config.SYNC_PAGE_SIZE, start_at: Optional[str] = None) -> Optional[list]:
     """One page of watch history, newest first. `kind` is 'movies', 'shows' or None for both."""
     path = ["history"] + ([kind] if kind in ("movies", "shows") else [])
-    params = {"page": page, "limit": limit}
+    params = {"page": page, "limit": limit, "extended": "full"}  # full adds runtimes
     if start_at:
         params["start_at"] = start_at
     return await _get_ok(web, _user_url(username, *path), params)
@@ -91,6 +91,17 @@ async def fetch_new_history(web: HttpClient, username: str, since: Optional[str]
         if len(batch) < config.SYNC_PAGE_SIZE:
             break
     return entries
+
+
+async def count(web: HttpClient, username: str, *path: str) -> Optional[int]:
+    """Total items in a paginated list, read from Trakt's header with a one-item request."""
+    resp = await _get(web, _user_url(username, *path), {"page": 1, "limit": 1})
+    if not resp or resp.status != 200:
+        return None
+    try:
+        return int(resp.headers.get("X-Pagination-Item-Count"))
+    except (TypeError, ValueError, AttributeError):
+        return len(resp.data) if isinstance(resp.data, list) else None
 
 
 async def get_trending(web: HttpClient, limit: int = 5) -> list:

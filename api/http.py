@@ -17,6 +17,7 @@ MAX_RETRY_AFTER = 60
 class Response(NamedTuple):
     status: int
     data: Any
+    headers: Any = None
 
 
 class RateLimiter:
@@ -82,7 +83,7 @@ class HttpClient:
                     data = None
                     if resp.status != 204 and resp.content_type == "application/json":
                         data = await resp.json()
-                    return Response(resp.status, data)
+                    return Response(resp.status, data, resp.headers.copy())
             except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
                 logger.warning("%s %s failed: %s", method, _safe_url(url), type(e).__name__)
                 return None

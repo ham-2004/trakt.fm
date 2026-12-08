@@ -17,6 +17,7 @@ INCREMENTAL_MAX_PAGES = 5
 class SyncCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        self.backfilled: set[str] = set()  # Users already re-fetched once for missing runtimes
         self.sync_history.start()
         self.housekeeping.start()
 
@@ -30,6 +31,9 @@ class SyncCog(commands.Cog):
         total = 0
         for discord_id, username, since in await db.trakt_users_to_sync():
             try:
+                if username not in self.backfilled and await db.missing_runtimes(username):
+                    since = None  # Re-read history once to fill in runtimes saved before v3
+                    self.backfilled.add(username)
                 pages = INCREMENTAL_MAX_PAGES if since else config.FIRST_SYNC_MAX_PAGES
                 entries = await trakt_api.fetch_new_history(web, username, since, max_pages=pages)
                 total += await db.save_history(discord_id, username, entries)

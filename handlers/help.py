@@ -32,7 +32,7 @@ CATEGORIES = {
 def overview_embed() -> discord.Embed:
     p = config.PREFIX
     embed = brand_embed(
-        title=f"🎬 {config.BRAND_NAME}",
+        title=config.BRAND_NAME,
         description=(f"Shows what you're watching on Trakt and Letterboxd. Every command works with `{p}` "
                      f"or as a `/` command.\n\nStart with `{p}link trakt` or `{p}link lb <username>`, "
                      f"then try `{p}nw`.\n\nPick a category below."))

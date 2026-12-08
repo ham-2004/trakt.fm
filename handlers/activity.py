@@ -59,13 +59,13 @@ async def _playing_embed(ctx, target: Target, playing: dict) -> discord.Embed:
     lines = []
     if playing.get("type") == "episode" and isinstance(playing.get("show"), dict):
         show, episode = playing["show"], playing.get("episode") or {}
-        embed.title, embed.url = f"📺 {media_title(show)}", trakt_url("show", show)
+        embed.title, embed.url = media_title(show), trakt_url("show", show)
         lines.append(f"**S{episode.get('season', 0):02}E{episode.get('number', 0):02}** · "
                      f"*{clean(episode.get('title') or 'Unknown episode')}*")
         poster = await trakt_poster(web, "show", show)
     else:
         movie = playing.get("movie") or {}
-        embed.title, embed.url = f"🎬 {media_title(movie)}", trakt_url("movie", movie)
+        embed.title, embed.url = media_title(movie), trakt_url("movie", movie)
         poster = await trakt_poster(web, "movie", movie)
 
     progress = _progress_bar(playing.get("started_at"), playing.get("expires_at"))
@@ -108,7 +108,7 @@ async def _last_watch_embed(ctx, target: Target, heading: str) -> discord.Embed:
     entry = entries[0]
     kind, item = trakt_api.media_of(entry)
     when = trakt_api.parse_time(entry["watched_at"])
-    embed = brand_embed(title=f"{'🎬' if kind == 'movie' else '📺'} {media_title(item)}", url=trakt_url(kind, item))
+    embed = brand_embed(title=media_title(item), url=trakt_url(kind, item))
     set_author(embed, heading, target.user, profile_url("trakt", target.username))
 
     if kind == "show":
@@ -118,7 +118,7 @@ async def _last_watch_embed(ctx, target: Target, heading: str) -> discord.Embed:
         today = datetime.now(timezone.utc).date()
         binge = sum(1 for e in entries if "episode" in e and trakt_api.parse_time(e["watched_at"]).date() == today)
         if binge > 1:
-            embed.set_footer(text=f"🔥 {binge} episodes today • {config.BRAND_FOOTER}")
+            embed.set_footer(text=f"{binge} episodes today • {config.BRAND_FOOTER}")
     else:
         embed.description = f"Watched {discord_time(when)}"
 
@@ -136,14 +136,14 @@ async def _last_letterboxd_embed(ctx, target: Target, heading: str) -> discord.E
         return info_embed(f"No diary entries yet on [Letterboxd]({profile_url('letterboxd', target.username)}).")
 
     entry = feed.diary[0]
-    embed = brand_embed(title=f"🎬 {media_title(entry)}", url=letterboxd_link(entry.get("link")))
+    embed = brand_embed(title=media_title(entry), url=letterboxd_link(entry.get("link")))
     set_author(embed, heading, target.user, profile_url("letterboxd", target.username))
     lines = []
     stars = letterboxd_api.format_stars(entry.get("rating"))
     if stars:
         lines.append(stars)
     when = trakt_api.parse_time(f"{entry['watched_date']}T00:00:00+00:00")
-    lines.append(f"Watched {discord_time(when, 'D')}" + (" · 🔁 rewatch" if entry.get("rewatch") else ""))
+    lines.append(f"Watched {discord_time(when, 'D')}" + (" · rewatch" if entry.get("rewatch") else ""))
     embed.description = "\n".join(lines)
     poster = await letterboxd_poster(ctx.bot.web, entry)
     if poster:
@@ -187,7 +187,7 @@ async def grid(ctx: commands.Context, kind=None, member=None):
             items = [(await trakt_poster(web, k, item), plain_title(item)) for k, item in picked]
             movies, show_count = await ctx.bot.db.counts(target.username)
             heading = "Latest shows" if shows else "Latest movies"
-            footer = f"🎬 {movies:,} movies · 📺 {show_count:,} episodes"
+            footer = f"{movies:,} movies · {show_count:,} episodes"
 
         if not items:
             return await ctx.send(embed=info_embed("Nothing to show yet."))
@@ -225,14 +225,13 @@ class WatchlistView(discord.ui.View):
         current = self.watchlist[start:start + self.per_page]
         if self.single:
             kind, item = current[0]
-            embed = brand_embed(title=f"{'🎬' if kind == 'movie' else '📺'} {media_title(item)}",
-                                url=trakt_url(kind, item))
+            embed = brand_embed(title=media_title(item), url=trakt_url(kind, item))
             poster = await trakt_poster(self.ctx.bot.web, kind, item)
             if poster:
                 embed.set_image(url=poster)
         else:
             embed = brand_embed(description="\n".join(
-                f"{'🎬' if kind == 'movie' else '📺'} {media_title(item)}" for kind, item in current))
+                f"{media_title(item)} · {kind}" for kind, item in current))
         set_author(embed, "Watchlist", self.target.user, url)
         embed.set_footer(text=f"{'Item' if self.single else 'Page'} {self.page + 1} of {self.pages} · "
                               f"{len(self.watchlist)} titles • {config.BRAND_FOOTER}")
@@ -306,8 +305,7 @@ async def pick(ctx: commands.Context, member=None):
         if not items:
             return await ctx.send(embed=info_embed("The watchlist is empty, so there's nothing to pick from."))
         kind, item = random.choice(items)
-        embed = brand_embed(title=f"{'🎬' if kind == 'movie' else '📺'} {media_title(item)}",
-                            url=trakt_url(kind, item),
+        embed = brand_embed(title=media_title(item), url=trakt_url(kind, item),
                             description=f"Picked at random from {len(items):,} titles on the watchlist.")
         set_author(embed, "Tonight's pick", target.user, profile_url("trakt", target.username) + "/watchlist")
         poster = await trakt_poster(ctx.bot.web, kind, item)

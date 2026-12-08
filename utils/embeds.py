@@ -21,11 +21,11 @@ def brand_embed(**kwargs) -> discord.Embed:
 
 
 def error_embed(description: str, title: str = "Error") -> discord.Embed:
-    return discord.Embed(title=f"❌ {title}", description=description, color=discord.Color.red())
+    return discord.Embed(title=title, description=description, color=discord.Color.red())
 
 
 def success_embed(description: str, title: str = "Done") -> discord.Embed:
-    return brand_embed(title=f"✅ {title}", description=description)
+    return brand_embed(title=title, description=description)
 
 
 def info_embed(description: str, title: str = None) -> discord.Embed:
@@ -33,7 +33,7 @@ def info_embed(description: str, title: str = None) -> discord.Embed:
 
 
 def loading_embed(description: str) -> discord.Embed:
-    return brand_embed(description=f"⏳ {description}")
+    return brand_embed(description=description)
 
 
 def not_linked_embed(service: str) -> discord.Embed:
