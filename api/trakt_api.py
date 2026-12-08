@@ -66,10 +66,14 @@ async def get_watchlist(web: HttpClient, username: str, limit: int = 500) -> Opt
 
 
 async def get_history(web: HttpClient, username: str, kind: Optional[str] = None, *, page: int = 1,
-                      limit: int = config.SYNC_PAGE_SIZE, start_at: Optional[str] = None) -> Optional[list]:
-    """One page of watch history, newest first. `kind` is 'movies', 'shows' or None for both."""
+                      limit: int = config.SYNC_PAGE_SIZE, start_at: Optional[str] = None,
+                      full: bool = True) -> Optional[list]:
+    """One page of watch history, newest first. `kind` is 'movies', 'shows' or None for both.
+    `full` adds runtimes and other details; leave it off when only titles and ids are needed."""
     path = ["history"] + ([kind] if kind in ("movies", "shows") else [])
-    params = {"page": page, "limit": limit, "extended": "full"}  # full adds runtimes
+    params = {"page": page, "limit": limit}
+    if full:
+        params["extended"] = "full"
     if start_at:
         params["start_at"] = start_at
     return await _get_ok(web, _user_url(username, *path), params)

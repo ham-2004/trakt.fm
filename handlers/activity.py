@@ -1,4 +1,5 @@
 """What people watch: .nw, .watched, .grid, .wl, .pick"""
+import asyncio
 import math
 import random
 from datetime import datetime, timezone
@@ -9,6 +10,7 @@ from discord.ext import commands
 
 import config
 from api import letterboxd_api, trakt_api
+from api.tmdb_api import grid_size
 from handlers.common import (Target, discord_time, letterboxd_link, letterboxd_poster, media_title, plain_title,
                              profile_url, resolve, set_author, trakt_poster, trakt_url)
 from utils.embeds import brand_embed, clean, error_embed, info_embed
@@ -166,12 +168,13 @@ async def grid(ctx: commands.Context, kind=None, member=None):
             if feed is None:
                 return await ctx.send(embed=load_failed("letterboxd"))
             entries = feed.diary[:6]
-            items = [(await letterboxd_poster(web, e), plain_title(e)) for e in entries]
+            urls = await asyncio.gather(*(letterboxd_poster(web, e) for e in entries))
+            items = list(zip(urls, map(plain_title, entries)))
             heading, footer = "Latest on Letterboxd", f"Latest {len(items)} diary entries"
         else:
             shows = kind == "shows"
             history = await trakt_api.get_history(web, target.username, "shows" if shows else "movies",
-                                                  limit=100 if shows else 20)
+                                                  limit=100 if shows else 20, full=False)
             if history is None:
                 return await ctx.send(embed=load_failed("trakt"))
             picked, seen = [], set()
@@ -184,7 +187,8 @@ async def grid(ctx: commands.Context, kind=None, member=None):
                 picked.append((media_kind, item))
                 if len(picked) == 6:
                     break
-            items = [(await trakt_poster(web, k, item), plain_title(item)) for k, item in picked]
+            urls = await asyncio.gather(*(trakt_poster(web, k, item) for k, item in picked))
+            items = [(grid_size(url), plain_title(item)) for url, (_, item) in zip(urls, picked)]
             movies, show_count = await ctx.bot.db.counts(target.username)
             heading = "Latest shows" if shows else "Latest movies"
             footer = f"{movies:,} movies · {show_count:,} episodes"

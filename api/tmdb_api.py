@@ -10,10 +10,18 @@ logger = logging.getLogger("primetime.tmdb")
 
 BASE_URL = "https://api.themoviedb.org/3"
 POSTER_BASE = "https://image.tmdb.org/t/p/w500"
+GRID_POSTER_BASE = "https://image.tmdb.org/t/p/w342"  # Grid tiles are 200 px wide
 
 # Small in-memory cache: posters are fetched live and never written to disk.
 _cache: "OrderedDict[tuple, str]" = OrderedDict()
 _CACHE_SIZE = 1000
+
+
+def grid_size(url: Optional[str]) -> Optional[str]:
+    """The same TMDB poster at the smaller size grids need (about a third of the bytes)."""
+    if url and url.startswith(POSTER_BASE):
+        return GRID_POSTER_BASE + url[len(POSTER_BASE):]
+    return url
 
 
 async def get_poster(web: HttpClient, kind: str, *, tmdb_id=None, title: Optional[str] = None,
