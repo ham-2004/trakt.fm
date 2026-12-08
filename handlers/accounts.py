@@ -140,10 +140,12 @@ async def _wait_for_approval(web, code: dict) -> Optional[str]:
 
 # --- .link lb (M1: one-time code in a public list) ---
 
+LETTERBOXD_CHECK_SECONDS = 30
+
+
 async def link_letterboxd(ctx: commands.Context, username: Optional[str]):
     if not username:
-        return await ctx.send(embed=info_embed(f"Usage: `{config.PREFIX}link lb <username>`, "
-                                               f"then `{config.PREFIX}link lb verify`."))
+        return await ctx.send(embed=info_embed(f"Usage: `{config.PREFIX}link lb <username>`"))
     if username.lower() == "verify":
         return await verify_letterboxd(ctx)
     if not is_valid_letterboxd_username(username):
@@ -161,17 +163,66 @@ async def link_letterboxd(ctx: commands.Context, username: Optional[str]):
 
     code = f"primetime-{secrets.token_hex(3)}"
     await db.put_code(user_id, "letterboxd", feed.slug, code, config.CODE_TTL_SECONDS)
-    await ctx.send(embed=brand_embed(
-        title="Prove it's your Letterboxd",
-        description=(f"1. On Letterboxd, signed in as **{clean(feed.slug)}**, create a **public list** named "
-                     f"**`{code}`** (add any one film).\n"
-                     f"2. Run `{config.PREFIX}link lb verify` within {config.CODE_TTL_SECONDS // 60} minutes.\n"
-                     f"3. Delete the list once you're linked.\n\n"
-                     f"Letterboxd can take a few minutes to show a new list in your feed.")),
+    expires = f"<t:{int(time.time() + config.CODE_TTL_SECONDS)}:R>"
+    status = await ctx.send(embed=brand_embed(
+        title="Link your Letterboxd account",
+        description=(f"Signed in to Letterboxd as **{clean(feed.slug)}**, create a public list named\n"
+                     f"## `{code}`\n"
+                     f"Add any one film and save it. That's all: I'll spot it and link you automatically, "
+                     f"usually within a minute or two. Delete the list afterwards.\n\n"
+                     f"The code expires {expires}.")),
         view=link_button("Create list on Letterboxd", "https://letterboxd.com/list/new/"), ephemeral=True)
+
+    async def show(embed: discord.Embed):
+        try:
+            await status.edit(embed=embed, view=None)
+        except discord.HTTPException:
+            await ctx.send(embed=embed, ephemeral=True)
+
+    outcome = await _watch_for_code(ctx.bot, user_id, feed.slug, code)
+    if outcome == "linked":
+        await show(_letterboxd_linked_embed(feed.slug, code))
+    elif outcome == "taken":
+        await show(error_embed("That Letterboxd account is already linked to another Discord user.",
+                               title="Not linked"))
+    elif outcome == "expired":
+        await show(error_embed(f"I didn't see a `{code}` list before the code expired. Run "
+                               f"`{config.PREFIX}link lb {clean(feed.slug)}` to get a new one.", title="Not linked"))
+    # "replaced": a newer code or a manual verify took over; leave this message alone
+
+
+async def _watch_for_code(bot, user_id: int, username: str, code: str) -> str:
+    """Checks the member's feed every 30 seconds until the code shows up in a list title."""
+    deadline = time.monotonic() + config.CODE_TTL_SECONDS
+    while time.monotonic() < deadline:
+        await asyncio.sleep(LETTERBOXD_CHECK_SECONDS)
+        if await bot.db.get_code(user_id, "letterboxd") != (username, code):
+            return "replaced"
+        result = await _try_letterboxd_code(bot, user_id, username, code)
+        if result != "missing":
+            return result
+    return "expired"
+
+
+async def _try_letterboxd_code(bot, user_id: int, username: str, code: str) -> str:
+    """'linked', 'taken' or 'missing'."""
+    feed = await letterboxd_api.get_feed(bot.web, username)
+    if not feed or not letterboxd_api.feed_has_code(feed, code):
+        return "missing"
+    try:
+        await bot.db.link(user_id, "letterboxd", feed.slug)
+    except AlreadyLinked:
+        return "taken"
+    return "linked"
+
+
+def _letterboxd_linked_embed(slug: str, code: str) -> discord.Embed:
+    return success_embed(f"Linked [{clean(slug)}]({profile_url('letterboxd', slug)}). You can delete the "
+                         f"`{code}` list now. Try `{config.PREFIX}watched lb`.", title="Letterboxd linked")
 
 
 async def verify_letterboxd(ctx: commands.Context):
+    """Manual check, for anyone who'd rather not wait for the automatic one."""
     db, user_id = ctx.bot.db, ctx.author.id
     pending = await db.get_code(user_id, "letterboxd")
     if not pending:
@@ -179,18 +230,14 @@ async def verify_letterboxd(ctx: commands.Context):
                                                 f"`{config.PREFIX}link lb <username>`."))
     username, code = pending
     async with ctx.typing():
-        feed = await letterboxd_api.get_feed(ctx.bot.web, username)
-    if not feed or not letterboxd_api.feed_has_code(feed, code):
+        result = await _try_letterboxd_code(ctx.bot, user_id, username, code)
+    if result == "missing":
         return await ctx.send(embed=info_embed(
             f"I can't see a list named `{code}` on **{clean(username)}**'s feed yet. If you just made it, "
-            f"give Letterboxd a few minutes and try again."))
-    try:
-        await db.link(user_id, "letterboxd", feed.slug)
-    except AlreadyLinked:
+            f"give Letterboxd a minute; I'm also checking automatically."))
+    if result == "taken":
         return await ctx.send(embed=error_embed("That Letterboxd account is already linked to another Discord user."))
-    await ctx.send(embed=success_embed(
-        f"Linked [{clean(feed.slug)}]({profile_url('letterboxd', feed.slug)}). You can delete the `{code}` list now.",
-        title="Letterboxd linked"))
+    await ctx.send(embed=_letterboxd_linked_embed(username, code))
 
 
 async def link(ctx: commands.Context, service: str, username: Optional[str] = None):

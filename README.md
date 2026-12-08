@@ -13,7 +13,7 @@ their privacy setting allows it.
 | Command | Short | What it does |
 | --- | --- | --- |
 | `.link trakt` | | Link Trakt by signing in on trakt.tv |
-| `.link lb <username>` then `.link lb verify` | | Link Letterboxd with a one-time code |
+| `.link lb <username>` | | Link Letterboxd: make a public list named with the code it gives you, and it links you automatically |
 | `.unlink [trakt/lb]` | | Unlink one or both and delete the saved history |
 | `.nw [@user]` | | Now watching, or the last watch |
 | `.watched [trakt/lb] [@user]` | `.w` | Last watch |
