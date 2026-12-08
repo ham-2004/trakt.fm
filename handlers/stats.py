@@ -2,6 +2,7 @@
 import asyncio
 from typing import NamedTuple, Optional
 
+import discord
 from discord.ext import commands
 
 from api import trakt_api
@@ -71,19 +72,25 @@ async def card(ctx: commands.Context, source=None, member=None):
     if summary is None:
         return await ctx.send(embed=load_failed("trakt"))
 
-    s = summary
-    days = f"{s.days:,}{'' if s.time_complete else '+'}"
-    embed = brand_embed(description=f"**{days} days** watched · {rank_for(s.days)}")
-    embed.set_author(name=target.user.display_name, icon_url=target.user.display_avatar.url,
-                     url=profile_url("trakt", target.username))
+    await ctx.send(embed=card_embed(target, summary))
+
+
+def card_embed(target, s: Summary) -> discord.Embed:
+    """A few short lines rather than fields, so it stays compact on phones, where fields stack."""
+    plus = "" if s.time_complete else "+"
+    profile = profile_url("trakt", target.username)
+    embed = brand_embed(description="\n".join([
+        f"**{s.days:,}{plus} days** watched · {rank_for(s.days)}",
+        "",
+        f"**{s.movies:,}** movie plays · {hours(s.movie_minutes, s.time_complete)}",
+        f"**{s.episodes:,}** episodes · {hours(s.episode_minutes, s.time_complete)}",
+        f"**{s.ratings:,}** ratings · **{s.followers:,}** followers · **{s.following:,}** following",
+        "",
+        f"[{clean(target.username)} on Trakt]({profile})",
+    ]))
+    embed.set_author(name=target.user.display_name, icon_url=target.user.display_avatar.url, url=profile)
     embed.set_thumbnail(url=target.user.display_avatar.url)
-    embed.add_field(name="Movies", value=f"{s.movies:,}\n{hours(s.movie_minutes, s.time_complete)}")
-    embed.add_field(name="Episodes", value=f"{s.episodes:,}\n{hours(s.episode_minutes, s.time_complete)}")
-    embed.add_field(name="Ratings", value=f"{s.ratings:,}")
-    embed.add_field(name="Followers", value=f"{s.followers:,}")
-    embed.add_field(name="Following", value=f"{s.following:,}")
-    embed.add_field(name="Trakt", value=f"[{clean(target.username)}]({profile_url('trakt', target.username)})")
-    await ctx.send(embed=embed)
+    return embed
 
 
 async def versus(ctx: commands.Context, member):

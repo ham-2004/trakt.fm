@@ -1,5 +1,6 @@
 """The stats card uses Trakt's list totals, and falls back to saved runtimes when /stats is all zeros."""
 import re
+from types import SimpleNamespace
 
 from api.http import Response
 from handlers import stats
@@ -68,3 +69,13 @@ def test_card_text_has_no_emojis():
     text = f"{s.days} {stats.rank_for(s.days)} {stats.hours(s.movie_minutes, True)}"
     assert not re.search("[\U0001F300-\U0001FAFF☀-➿]", text)
     assert stats.hours(90, False) == "2+ h"
+
+
+def test_card_is_compact_text_not_fields():
+    target = SimpleNamespace(username="kizzipapi", user=fake_user(1, "globglogabgalab"))
+    embed = stats.card_embed(target, stats.Summary(153, 1030, 19560, 40800, True, 67, 6, 6))
+    assert embed.fields == []
+    lines = embed.description.split("\n")
+    assert lines[0] == "**41.9 days** watched · Popcorn Enthusiast"
+    assert "**153** movie plays · 326 h" in lines
+    assert "**67** ratings · **6** followers · **6** following" in lines
